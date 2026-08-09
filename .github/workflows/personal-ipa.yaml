@@ -1,0 +1,95 @@
+name: Build Personal Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [personal]
+
+jobs:
+  build:
+    name: Build Unsigned IPA
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: irgaly/xcode-cache@v1
+        with:
+          key: mnga-personal-${{ github.sha }}
+          restore-keys: mnga-personal-
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26"
+
+      - uses: jdx/mise-action@v4
+
+      - name: Install Prereqs
+        run: brew install swift-protobuf
+
+      # 构建 Rust 内核（仅真机 arm64），产出 out/logic-ios.xcframework
+      - name: Build Rust Logic (iOS device)
+        run: make logic ALL_TARGETS="aarch64-apple-ios" MODE=debug
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: sccache
+
+      - name: Generate Xcode Project
+        run: tuist generate
+        working-directory: app
+
+      # 验证 workspace / scheme 名称
+      - name: Inspect workspace & scheme
+        run: cd app && xcodebuild -list
+
+      # 用 build 而非 archive：build 对签名/capability 更宽松，
+      # 可绕开 iCloud 等 capability 在 archive 阶段强制要求 provisioning 的问题。
+      # CODE_SIGNING_ALLOWED=NO 产出未签名 .app，最后由 Sideloadly 重签。
+      - name: Build app (no signing)
+        run: |
+          cd app
+          mkdir -p build
+          set -o pipefail
+          xcodebuild build \
+            -workspace MNGA.xcworkspace \
+            -scheme MNGA \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO \
+            ENABLE_BITCODE=NO \
+            2>&1 | tee build/build.log
+          echo "=== MNGA.app location ==="
+          find build/DerivedData -name "MNGA.app" -type d
+
+      # 失败时把完整 xcodebuild 日志作为 artifact 上传（先 mkdir 确保目录存在，避免上次 tee 打开失败）
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: app/build/build.log
+
+      # 把未签名 .app 直接打成 IPA（Sideloadly 安装时会重新签名）
+      - name: Package unsigned IPA
+        run: |
+          cd app
+          APP=$(find build/DerivedData -name "MNGA.app" -type d | head -1)
+          if [ -z "$APP" ]; then echo "ERROR: MNGA.app not found"; exit 1; fi
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -r "$APP" build/Payload/
+          cd build && zip -r MNGA-unsigned.ipa Payload && cd ..
+          echo "IPA size: $(du -h build/MNGA-unsigned.ipa | cut -f1)"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MNGA-unsigned-ipa
+          path: app/build/MNGA-unsigned.ipa
