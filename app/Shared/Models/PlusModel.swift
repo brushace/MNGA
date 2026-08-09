@@ -81,12 +81,10 @@ class PaywallModel: ObservableObject {
   @Published var debugOverride: UnlockStatus? = nil
 
   var status: UnlockStatus {
-    // [Personal-use] 强制 MNGA Plus 常驻解锁。设为 false 可恢复原始（基于 StoreKit）行为。
-    let forceUnlocked = true
     #if DEBUG
-      debugOverride ?? (forceUnlocked ? .paid : cachedStatus)
+      debugOverride ?? .paid
     #else
-      forceUnlocked ? .paid : cachedStatus
+      .paid
     #endif
   }
 
